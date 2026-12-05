@@ -1,0 +1,89 @@
+name: Docker Build Recovery
+
+on:
+  workflow_run:
+    workflows:
+      - Docker Build
+    types:
+      - completed
+
+permissions:
+  actions: write
+  issues: write
+
+jobs:
+  retry:
+    name: Retry failed Docker build
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    steps:
+      - name: Retry failed jobs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          echo "Retrying failed jobs from $RUN_URL"
+          gh run rerun "$RUN_ID" \
+            --repo "$REPOSITORY" \
+            --failed
+
+  report:
+    name: Report persistent Docker build failure
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt > 1
+    runs-on: ubuntu-latest
+    steps:
+      - name: Open or update failure issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          EVENT_NAME: ${{ github.event.workflow_run.event }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+
+          short_sha="${HEAD_SHA:0:12}"
+          marker="<!-- docker-build-run-id:$RUN_ID -->"
+          existing_issue="$(
+            gh issue list \
+              --repo "$REPOSITORY" \
+              --state open \
+              --search "$RUN_ID in:body" \
+              --json number \
+              --jq '.[0].number // empty'
+          )"
+
+          body="$(cat <<EOF
+          ## Docker Build failed after retry
+
+          - Run: $RUN_URL
+          - Attempt: $RUN_ATTEMPT
+          - Event: \`$EVENT_NAME\`
+          - Branch/ref: \`$HEAD_BRANCH\`
+          - Commit: \`$HEAD_SHA\`
+
+          Review the workflow logs before retrying again or publishing a release.
+
+          $marker
+          EOF
+          )"
+
+          if [ -n "$existing_issue" ]; then
+            gh issue comment "$existing_issue" \
+              --repo "$REPOSITORY" \
+              --body "$body"
+          else
+            gh issue create \
+              --repo "$REPOSITORY" \
+              --title "Docker Build failed after retry ($short_sha)" \
+              --body "$body"
+          fi
