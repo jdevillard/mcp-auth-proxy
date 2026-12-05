@@ -27,16 +27,18 @@ import (
 )
 
 type IDPRouter struct {
-	repo               repository.Repository
-	privKey            *rsa.PrivateKey
-	logger             *zap.Logger
-	externalURL        string
-	hasher             fosite.Hasher
-	provider           fosite.OAuth2Provider
-	signer             *jwt.DefaultSigner
-	authRouter         *auth.AuthRouter
-	consentTitle       string
-	consentDescription string
+	repo                      repository.Repository
+	privKey                   *rsa.PrivateKey
+	logger                    *zap.Logger
+	externalURL               string
+	hasher                    fosite.Hasher
+	provider                  fosite.OAuth2Provider
+	signer                    *jwt.DefaultSigner
+	authRouter                *auth.AuthRouter
+	consentTitle              string
+	consentDescription        string
+	clientAuthenticator       fosite.ClientAuthenticationStrategy
+	deviceVerificationLimiter *deviceVerificationLimiter
 }
 
 func NewIDPRouter(
@@ -66,16 +68,22 @@ func NewIDPRouter(
 		ClientSecretsHasher:            hasher,
 	}
 	provider, signer := customCompose(config, repo, privKey)
+	fositeProvider, ok := provider.(*fosite.Fosite)
+	if !ok {
+		return nil, fmt.Errorf("unexpected OAuth provider type %T", provider)
+	}
 
 	return &IDPRouter{
-		repo:        repo,
-		privKey:     privKey,
-		logger:      logger,
-		externalURL: externalURL,
-		hasher:      hasher,
-		provider:    provider,
-		signer:      signer,
-		authRouter:  authRouter,
+		repo:                      repo,
+		privKey:                   privKey,
+		logger:                    logger,
+		externalURL:               externalURL,
+		hasher:                    hasher,
+		provider:                  provider,
+		signer:                    signer,
+		authRouter:                authRouter,
+		clientAuthenticator:       fositeProvider.AuthenticateClient,
+		deviceVerificationLimiter: newDeviceVerificationLimiter(),
 	}, nil
 }
 
@@ -101,6 +109,7 @@ func customCompose(config *fosite.Config, storage any, key any) (fosite.OAuth2Pr
 		compose.OAuth2RefreshTokenGrantFactory,
 		compose.OAuth2TokenIntrospectionFactory,
 		compose.OAuth2PKCEFactory,
+		deviceGrantFactory,
 	)
 	return provider, signer
 }
@@ -135,6 +144,9 @@ func (a *IDPRouter) SetupRoutes(router gin.IRouter) {
 	router.POST(TokenEndpoint, a.handleToken)
 	router.POST(IntrospectionEndpoint, a.handleIntrospect)
 	router.POST(RegistrationEndpoint, a.handleRegister)
+	router.POST(DeviceAuthorizationEndpoint, a.handleDeviceAuthorization)
+	router.GET(DeviceVerificationEndpoint, a.authRouter.RequireAuth(), a.handleDeviceVerification)
+	router.POST(DeviceVerificationEndpoint, a.authRouter.RequireAuth(), a.handleDeviceVerification)
 	router.GET(OauthAuthorizationServerEndpoint, a.handleOauthAuthorizationServer)
 	router.GET(JWKSEndpoint, a.handleJWKS)
 }
@@ -586,6 +598,7 @@ type authorizationServerResponse struct {
 	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
 	TokenEndpoint                     string   `json:"token_endpoint"`
 	RegistrationEndpoint              string   `json:"registration_endpoint"`
+	DeviceAuthorizationEndpoint       string   `json:"device_authorization_endpoint"`
 	ScopesSupported                   []string `json:"scopes_supported"`
 	ResponseTypesSupported            []string `json:"response_types_supported"`
 	ResponseModesSupported            []string `json:"response_modes_supported"`
@@ -613,16 +626,23 @@ func (a *IDPRouter) handleOauthAuthorizationServer(c *gin.Context) {
 		c.JSON(500, gin.H{"error": "server_error", "error_description": err.Error()})
 		return
 	}
+	deviceAuthorizationEndpoint, err := url.JoinPath(a.externalURL, DeviceAuthorizationEndpoint)
+	if err != nil {
+		a.logger.Error("Failed to create device authorization endpoint URL", zap.Error(err))
+		c.JSON(500, gin.H{"error": "server_error", "error_description": err.Error()})
+		return
+	}
 
 	res := &authorizationServerResponse{
 		Issuer:                            a.externalURL,
 		AuthorizationEndpoint:             authorizationEndpoint,
 		TokenEndpoint:                     tokenEndpoint,
 		RegistrationEndpoint:              registrationEndpoint,
+		DeviceAuthorizationEndpoint:       deviceAuthorizationEndpoint,
 		ScopesSupported:                   []string{},
 		ResponseTypesSupported:            []string{"code"},
 		ResponseModesSupported:            []string{"query"},
-		GrantTypesSupported:               []string{"authorization_code", "refresh_token"},
+		GrantTypesSupported:               []string{"authorization_code", "refresh_token", DeviceCodeGrantType},
 		TokenEndpointAuthMethodsSupported: []string{"client_secret_basic", "client_secret_post", "none"},
 		CodeChallengeMethodsSupported:     []string{"S256"},
 	}

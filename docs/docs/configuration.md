@@ -36,6 +36,20 @@ Complete reference for all MCP Auth Proxy configuration options.
 
 Both values are plain text. The client ID, redirect URI, and requested scopes are still displayed when provided by the authorization request.
 
+#### Device Authorization Grant
+
+The proxy implements the OAuth 2.0 Device Authorization Grant for CLI and other input-constrained clients. Clients discover the device endpoint through `device_authorization_endpoint` in `/.well-known/oauth-authorization-server`.
+
+- Device authorization endpoint: `/.idp/device/auth`
+- Browser verification endpoint: `/.idp/device`
+- Grant type: `urn:ietf:params:oauth:grant-type:device_code`
+- Device code lifetime: 10 minutes
+- Initial polling interval: 5 seconds
+
+Device grants use the same configured Google, GitHub, OIDC, or password login as browser-based authorization code flows. The user code is single-use, expires with the device request, and code-entry attempts are rate limited per authenticated user.
+
+Register public CLI clients with `token_endpoint_auth_method: "none"` and include the device grant type in `grant_types`. Include `refresh_token` as a grant type if the client should receive refresh tokens.
+
 #### Password Authentication
 
 | Option                      | Environment Variable      | Default | Description                                                                                  |

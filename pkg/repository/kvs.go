@@ -257,6 +257,178 @@ func (r *kvsRepository) DeleteAuthorizeRequest(ctx context.Context, requestID st
 	return r.delete(ctx, "authorize_request-"+requestID)
 }
 
+func (r *kvsRepository) CreateDeviceAuthorization(ctx context.Context, authorization *DeviceAuthorization) error {
+	return r.db.Update(func(tx *bbolt.Tx) error {
+		bucket := tx.Bucket([]byte(r.bucketName))
+		r.deleteExpiredDeviceAuthorizations(bucket, time.Now().UTC())
+
+		codeKey := []byte("device_authorization-" + authorization.CodeHash)
+		userCodeKey := []byte("device_user_code-" + authorization.UserCode)
+		if bucket.Get(codeKey) != nil || bucket.Get(userCodeKey) != nil {
+			return ErrDeviceAuthorizationConflict
+		}
+		data, err := json.Marshal(authorization)
+		if err != nil {
+			return fmt.Errorf("failed to marshal device authorization: %w", err)
+		}
+		if err := bucket.Put(codeKey, data); err != nil {
+			return err
+		}
+		return bucket.Put(userCodeKey, []byte(authorization.CodeHash))
+	})
+}
+
+func (r *kvsRepository) GetDeviceAuthorizationByCode(ctx context.Context, codeHash string) (*DeviceAuthorization, error) {
+	var authorization DeviceAuthorization
+	if err := r.get(ctx, "device_authorization-"+codeHash, &authorization); err != nil {
+		return nil, err
+	}
+	return &authorization, nil
+}
+
+func (r *kvsRepository) GetDeviceAuthorizationByUserCode(ctx context.Context, userCode string) (*DeviceAuthorization, error) {
+	return r.getDeviceAuthorizationByUserCode(userCode)
+}
+
+func (r *kvsRepository) AuthorizeDeviceAuthorization(ctx context.Context, userCode string, sessionData json.RawMessage) error {
+	return r.transitionDeviceAuthorization(userCode, DeviceAuthorizationAuthorized, sessionData)
+}
+
+func (r *kvsRepository) DenyDeviceAuthorization(ctx context.Context, userCode string) error {
+	return r.transitionDeviceAuthorization(userCode, DeviceAuthorizationDenied, nil)
+}
+
+func (r *kvsRepository) PollDeviceAuthorization(ctx context.Context, codeHash string, now time.Time) (*DeviceAuthorization, bool, error) {
+	var authorization DeviceAuthorization
+	slowDown := false
+	err := r.db.Update(func(tx *bbolt.Tx) error {
+		bucket := tx.Bucket([]byte(r.bucketName))
+		key := []byte("device_authorization-" + codeHash)
+		data := bucket.Get(key)
+		if data == nil {
+			return fosite.ErrNotFound
+		}
+		if err := json.Unmarshal(data, &authorization); err != nil {
+			return err
+		}
+		if authorization.Status != DeviceAuthorizationPending {
+			return nil
+		}
+		if !authorization.LastPolledAt.IsZero() && now.Before(authorization.LastPolledAt.Add(time.Duration(authorization.PollInterval)*time.Second)) {
+			authorization.PollInterval += 5
+			slowDown = true
+		}
+		authorization.LastPolledAt = now
+		data, err := json.Marshal(&authorization)
+		if err != nil {
+			return err
+		}
+		return bucket.Put(key, data)
+	})
+	return &authorization, slowDown, err
+}
+
+func (r *kvsRepository) CompleteDeviceAuthorization(ctx context.Context, codeHash string, now time.Time, accessSignature, refreshSignature string, requester fosite.Requester) error {
+	requestData, err := json.Marshal(models.FromFositeReq(requester))
+	if err != nil {
+		return fmt.Errorf("failed to marshal device token request: %w", err)
+	}
+	return r.db.Update(func(tx *bbolt.Tx) error {
+		bucket := tx.Bucket([]byte(r.bucketName))
+		key := []byte("device_authorization-" + codeHash)
+		data := bucket.Get(key)
+		if data == nil {
+			return fosite.ErrNotFound
+		}
+		var authorization DeviceAuthorization
+		if err := json.Unmarshal(data, &authorization); err != nil {
+			return err
+		}
+		if !authorization.ExpiresAt.After(now) {
+			return ErrDeviceAuthorizationExpired
+		}
+		if authorization.Status != DeviceAuthorizationAuthorized {
+			return fosite.ErrNotFound
+		}
+		authorization.Status = DeviceAuthorizationConsumed
+		data, err := json.Marshal(&authorization)
+		if err != nil {
+			return err
+		}
+		if err := bucket.Put(key, data); err != nil {
+			return err
+		}
+		if err := bucket.Put([]byte("access_token-"+accessSignature), requestData); err != nil {
+			return err
+		}
+		if refreshSignature != "" {
+			if err := bucket.Put([]byte("refresh_token-"+refreshSignature), requestData); err != nil {
+				return err
+			}
+		}
+		return bucket.Delete([]byte("device_user_code-" + authorization.UserCode))
+	})
+}
+
+func (r *kvsRepository) getDeviceAuthorizationByUserCode(userCode string) (*DeviceAuthorization, error) {
+	var authorization DeviceAuthorization
+	err := r.db.View(func(tx *bbolt.Tx) error {
+		bucket := tx.Bucket([]byte(r.bucketName))
+		codeHash := bucket.Get([]byte("device_user_code-" + userCode))
+		if codeHash == nil {
+			return fosite.ErrNotFound
+		}
+		data := bucket.Get([]byte("device_authorization-" + string(codeHash)))
+		if data == nil {
+			return fosite.ErrNotFound
+		}
+		return json.Unmarshal(data, &authorization)
+	})
+	return &authorization, err
+}
+
+func (r *kvsRepository) transitionDeviceAuthorization(userCode string, status DeviceAuthorizationStatus, sessionData json.RawMessage) error {
+	return r.db.Update(func(tx *bbolt.Tx) error {
+		bucket := tx.Bucket([]byte(r.bucketName))
+		userKey := []byte("device_user_code-" + userCode)
+		codeHash := bucket.Get(userKey)
+		if codeHash == nil {
+			return fosite.ErrNotFound
+		}
+		key := []byte("device_authorization-" + string(codeHash))
+		data := bucket.Get(key)
+		if data == nil {
+			return fosite.ErrNotFound
+		}
+		var authorization DeviceAuthorization
+		if err := json.Unmarshal(data, &authorization); err != nil {
+			return err
+		}
+		if authorization.Status != DeviceAuthorizationPending || !authorization.ExpiresAt.After(time.Now().UTC()) {
+			return fosite.ErrInvalidGrant
+		}
+		authorization.Status = status
+		authorization.SessionData = sessionData
+		data, err := json.Marshal(&authorization)
+		if err != nil {
+			return err
+		}
+		return bucket.Put(key, data)
+	})
+}
+
+func (r *kvsRepository) deleteExpiredDeviceAuthorizations(bucket *bbolt.Bucket, now time.Time) {
+	cursor := bucket.Cursor()
+	prefix := []byte("device_authorization-")
+	for key, value := cursor.Seek(prefix); key != nil && bytes.HasPrefix(key, prefix); key, value = cursor.Next() {
+		var authorization DeviceAuthorization
+		if json.Unmarshal(value, &authorization) == nil && !authorization.ExpiresAt.After(now) {
+			_ = bucket.Delete([]byte("device_user_code-" + authorization.UserCode))
+			_ = cursor.Delete()
+		}
+	}
+}
+
 func (r *kvsRepository) Close() error {
 	return r.db.Close()
 }

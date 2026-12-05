@@ -119,10 +119,15 @@ func TestOAuthServerMetadata(t *testing.T) {
 	require.True(t, ok)
 	require.Contains(t, tokenEndpoint, ".idp/token")
 
+	deviceAuthorizationEndpoint, ok := metadata["device_authorization_endpoint"].(string)
+	require.True(t, ok)
+	require.Contains(t, deviceAuthorizationEndpoint, DeviceAuthorizationEndpoint)
+
 	grantTypes, ok := metadata["grant_types_supported"].([]any)
 	require.True(t, ok)
 	require.Contains(t, grantTypes, "authorization_code")
 	require.Contains(t, grantTypes, "refresh_token")
+	require.Contains(t, grantTypes, DeviceCodeGrantType)
 
 	responseTypes, ok := metadata["response_types_supported"].([]any)
 	require.True(t, ok)

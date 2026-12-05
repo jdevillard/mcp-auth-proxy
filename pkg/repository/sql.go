@@ -64,6 +64,21 @@ type authorizeRequestRecord struct {
 	UpdatedAt time.Time
 }
 
+type deviceAuthorizationRecord struct {
+	CodeHash     string `gorm:"primaryKey;size:512"`
+	UserCode     string `gorm:"uniqueIndex;size:64"`
+	RequestID    string `gorm:"size:512"`
+	ClientID     string `gorm:"size:512"`
+	Scopes       []byte `gorm:"not null"`
+	Audience     []byte `gorm:"not null"`
+	Status       string `gorm:"size:32;index"`
+	SessionData  []byte
+	CreatedAt    time.Time
+	ExpiresAt    time.Time `gorm:"index"`
+	LastPolledAt time.Time
+	PollInterval int64
+}
+
 func NewSQLRepository(driver string, dsn string) (Repository, error) {
 	if driver == "" {
 		return nil, fmt.Errorf("driver must not be empty")
@@ -96,6 +111,7 @@ func NewSQLRepository(driver string, dsn string) (Repository, error) {
 		&clientRecord{},
 		&pkceRequestSession{},
 		&authorizeRequestRecord{},
+		&deviceAuthorizationRecord{},
 	); err != nil {
 		return nil, fmt.Errorf("failed to migrate schema: %w", err)
 	}
@@ -390,6 +406,192 @@ func (r *sqlRepository) GetAuthorizeRequest(ctx context.Context, requestID strin
 
 func (r *sqlRepository) DeleteAuthorizeRequest(ctx context.Context, requestID string) error {
 	return r.db.WithContext(ctx).Delete(&authorizeRequestRecord{}, "request_id = ?", requestID).Error
+}
+
+func (r *sqlRepository) CreateDeviceAuthorization(ctx context.Context, authorization *DeviceAuthorization) error {
+	scopes, err := json.Marshal(authorization.Scopes)
+	if err != nil {
+		return err
+	}
+	audience, err := json.Marshal(authorization.Audience)
+	if err != nil {
+		return err
+	}
+	record := deviceAuthorizationRecord{
+		CodeHash:     authorization.CodeHash,
+		UserCode:     authorization.UserCode,
+		RequestID:    authorization.RequestID,
+		ClientID:     authorization.ClientID,
+		Scopes:       scopes,
+		Audience:     audience,
+		Status:       string(authorization.Status),
+		SessionData:  authorization.SessionData,
+		CreatedAt:    authorization.CreatedAt,
+		ExpiresAt:    authorization.ExpiresAt,
+		LastPolledAt: authorization.LastPolledAt,
+		PollInterval: authorization.PollInterval,
+	}
+	err = r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("expires_at <= ?", time.Now().UTC()).Delete(&deviceAuthorizationRecord{}).Error; err != nil {
+			return err
+		}
+		return tx.Create(&record).Error
+	})
+	if err != nil {
+		var existing int64
+		if queryErr := r.db.WithContext(ctx).Model(&deviceAuthorizationRecord{}).
+			Where("code_hash = ? OR user_code = ?", authorization.CodeHash, authorization.UserCode).
+			Count(&existing).Error; queryErr == nil && existing > 0 {
+			return ErrDeviceAuthorizationConflict
+		}
+		return err
+	}
+	return nil
+}
+
+func (r *sqlRepository) GetDeviceAuthorizationByCode(ctx context.Context, codeHash string) (*DeviceAuthorization, error) {
+	var record deviceAuthorizationRecord
+	if err := r.db.WithContext(ctx).First(&record, "code_hash = ?", codeHash).Error; err != nil {
+		return nil, deviceAuthorizationStorageError(err)
+	}
+	return record.toDeviceAuthorization()
+}
+
+func (r *sqlRepository) GetDeviceAuthorizationByUserCode(ctx context.Context, userCode string) (*DeviceAuthorization, error) {
+	var record deviceAuthorizationRecord
+	if err := r.db.WithContext(ctx).First(&record, "user_code = ?", userCode).Error; err != nil {
+		return nil, deviceAuthorizationStorageError(err)
+	}
+	return record.toDeviceAuthorization()
+}
+
+func (r *sqlRepository) AuthorizeDeviceAuthorization(ctx context.Context, userCode string, sessionData json.RawMessage) error {
+	return r.transitionDeviceAuthorization(ctx, userCode, DeviceAuthorizationAuthorized, sessionData)
+}
+
+func (r *sqlRepository) DenyDeviceAuthorization(ctx context.Context, userCode string) error {
+	return r.transitionDeviceAuthorization(ctx, userCode, DeviceAuthorizationDenied, nil)
+}
+
+func (r *sqlRepository) PollDeviceAuthorization(ctx context.Context, codeHash string, now time.Time) (*DeviceAuthorization, bool, error) {
+	var result *DeviceAuthorization
+	slowDown := false
+	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var record deviceAuthorizationRecord
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&record, "code_hash = ?", codeHash).Error; err != nil {
+			return deviceAuthorizationStorageError(err)
+		}
+		authorization, err := record.toDeviceAuthorization()
+		if err != nil {
+			return err
+		}
+		if authorization.Status == DeviceAuthorizationPending {
+			updates := map[string]any{"last_polled_at": now}
+			if !authorization.LastPolledAt.IsZero() && now.Before(authorization.LastPolledAt.Add(time.Duration(authorization.PollInterval)*time.Second)) {
+				authorization.PollInterval += 5
+				updates["poll_interval"] = authorization.PollInterval
+				slowDown = true
+			}
+			authorization.LastPolledAt = now
+			if err := tx.Model(&record).Updates(updates).Error; err != nil {
+				return err
+			}
+		}
+		result = authorization
+		return nil
+	})
+	return result, slowDown, err
+}
+
+func (r *sqlRepository) CompleteDeviceAuthorization(ctx context.Context, codeHash string, now time.Time, accessSignature, refreshSignature string, requester fosite.Requester) error {
+	requestData, err := marshalRequest(requester)
+	if err != nil {
+		return err
+	}
+	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		updated := tx.Model(&deviceAuthorizationRecord{}).
+			Where("code_hash = ? AND status = ? AND expires_at > ?", codeHash, DeviceAuthorizationAuthorized, now).
+			Update("status", DeviceAuthorizationConsumed)
+		if updated.Error != nil {
+			return updated.Error
+		}
+		if updated.RowsAffected != 1 {
+			var record deviceAuthorizationRecord
+			if err := tx.First(&record, "code_hash = ?", codeHash).Error; err != nil {
+				return deviceAuthorizationStorageError(err)
+			}
+			if !record.ExpiresAt.After(now) {
+				return ErrDeviceAuthorizationExpired
+			}
+			return fosite.ErrNotFound
+		}
+		accessSession := accessTokenSession{
+			Signature: accessSignature,
+			Request:   requestData,
+		}
+		if err := tx.Create(&accessSession).Error; err != nil {
+			return err
+		}
+		if refreshSignature != "" {
+			refreshSession := refreshTokenSession{
+				Signature:       refreshSignature,
+				AccessSignature: accessSignature,
+				Request:         requestData,
+			}
+			if err := tx.Create(&refreshSession).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (r *sqlRepository) transitionDeviceAuthorization(ctx context.Context, userCode string, status DeviceAuthorizationStatus, sessionData json.RawMessage) error {
+	updated := r.db.WithContext(ctx).Model(&deviceAuthorizationRecord{}).
+		Where("user_code = ? AND status = ? AND expires_at > ?", userCode, DeviceAuthorizationPending, time.Now().UTC()).
+		Updates(map[string]any{
+			"status":       status,
+			"session_data": sessionData,
+		})
+	if updated.Error != nil {
+		return updated.Error
+	}
+	if updated.RowsAffected != 1 {
+		return fosite.ErrInvalidGrant
+	}
+	return nil
+}
+
+func (r deviceAuthorizationRecord) toDeviceAuthorization() (*DeviceAuthorization, error) {
+	var scopes []string
+	if err := json.Unmarshal(r.Scopes, &scopes); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal device authorization scopes: %w", err)
+	}
+	var audience []string
+	if err := json.Unmarshal(r.Audience, &audience); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal device authorization audience: %w", err)
+	}
+	return &DeviceAuthorization{
+		CodeHash:     r.CodeHash,
+		UserCode:     r.UserCode,
+		RequestID:    r.RequestID,
+		ClientID:     r.ClientID,
+		Scopes:       scopes,
+		Audience:     audience,
+		Status:       DeviceAuthorizationStatus(r.Status),
+		SessionData:  r.SessionData,
+		CreatedAt:    r.CreatedAt,
+		ExpiresAt:    r.ExpiresAt,
+		LastPolledAt: r.LastPolledAt,
+		PollInterval: r.PollInterval,
+	}, nil
+}
+
+func deviceAuthorizationStorageError(err error) error {
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return fosite.ErrNotFound
+	}
+	return fmt.Errorf("failed to load device authorization: %w", err)
 }
 
 func (r *sqlRepository) Close() error {
