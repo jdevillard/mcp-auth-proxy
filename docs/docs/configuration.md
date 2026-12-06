@@ -48,7 +48,7 @@ The proxy implements the OAuth 2.0 Device Authorization Grant for CLI and other 
 
 Device grants use the same configured Google, GitHub, OIDC, or password login as browser-based authorization code flows. The user code is single-use, expires with the device request, and code-entry attempts are rate limited per authenticated user.
 
-Register public CLI clients with `token_endpoint_auth_method: "none"` and include the device grant type in `grant_types`. Include `refresh_token` as a grant type if the client should receive refresh tokens.
+Register public CLI clients with `token_endpoint_auth_method: "none"` and include `refresh_token` in `grant_types` if the client should receive refresh tokens. Public clients that include `refresh_token` are also registered for the device grant automatically for compatibility with CLI clients that omit the device grant type.
 
 #### Password Authentication
 

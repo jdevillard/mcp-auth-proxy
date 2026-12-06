@@ -230,6 +230,35 @@ func TestDeviceAuthorizationRejectsUnsupportedClientAndScope(t *testing.T) {
 	}
 }
 
+func TestDeviceAuthorizationSupportsPublicRefreshClientWithoutExplicitDeviceGrant(t *testing.T) {
+	server, _, _ := setupTestServer(t)
+
+	request, err := json.Marshal(registrationRequest{
+		ClientName:              "GitHub Copilot CLI",
+		GrantTypes:              []string{"authorization_code", "refresh_token"},
+		ResponseTypes:           []string{"code"},
+		TokenEndpointAuthMethod: "none",
+		RedirectURIs:            []string{"http://127.0.0.1:59036/"},
+	})
+	require.NoError(t, err)
+	response, err := http.Post(server.URL+RegistrationEndpoint, "application/json", bytes.NewReader(request))
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusCreated, response.StatusCode)
+
+	var client registrationResponse
+	require.NoError(t, json.NewDecoder(response.Body).Decode(&client))
+	require.Contains(t, client.GrantTypes, DeviceCodeGrantType)
+
+	deviceResponse, err := http.PostForm(server.URL+DeviceAuthorizationEndpoint, url.Values{
+		"client_id": {client.ClientID},
+		"resource":  {"http://localhost:8083/api/mcp"},
+	})
+	require.NoError(t, err)
+	defer deviceResponse.Body.Close()
+	require.Equal(t, http.StatusOK, deviceResponse.StatusCode)
+}
+
 func registerDeviceClient(t *testing.T, serverURL string, refresh bool) string {
 	t.Helper()
 	grantTypes := []string{DeviceCodeGrantType}

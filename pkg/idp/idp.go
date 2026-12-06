@@ -517,6 +517,25 @@ func (a *IDPRouter) handleRegister(c *gin.Context) {
 		req.TokenEndpointAuthMethod = "client_secret_basic"
 	}
 
+	// Some public native CLI clients register authorization_code and
+	// refresh_token but omit the device grant from grant_types. Preserve the
+	// RFC 7591 request while enabling the device flow for these clients.
+	if req.TokenEndpointAuthMethod == "none" {
+		hasDeviceGrant := false
+		hasRefreshGrant := false
+		for _, grantType := range req.GrantTypes {
+			switch grantType {
+			case DeviceCodeGrantType:
+				hasDeviceGrant = true
+			case "refresh_token":
+				hasRefreshGrant = true
+			}
+		}
+		if hasRefreshGrant && !hasDeviceGrant {
+			req.GrantTypes = append(req.GrantTypes, DeviceCodeGrantType)
+		}
+	}
+
 	for _, redirectURI := range req.RedirectURIs {
 		if err := validateRedirectURI(redirectURI); err != nil {
 			c.JSON(400, gin.H{"error": "invalid_redirect_uri", "error_description": err.Error()})
