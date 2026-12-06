@@ -91,3 +91,47 @@ Configure in Cursor settings:
   }
 }
 ```
+
+## CLI Device Authorization
+
+CLI clients can use the OAuth 2.0 Device Authorization Grant when they cannot expose a loopback callback. The CLI talks to the proxy's OAuth endpoints; the user completes the normal configured Google, GitHub, OIDC, or password login in a browser.
+
+The authorization server metadata at `https://{your-domain}/.well-known/oauth-authorization-server` publishes:
+
+- `device_authorization_endpoint`
+- `token_endpoint`
+- `registration_endpoint`
+- `urn:ietf:params:oauth:grant-type:device_code` in `grant_types_supported`
+
+### Dynamic client registration
+
+Register a public native client:
+
+```http
+POST https://{your-domain}/.idp/register
+Content-Type: application/json
+
+{
+  "client_name": "My CLI",
+  "grant_types": [
+    "urn:ietf:params:oauth:grant-type:device_code",
+    "refresh_token"
+  ],
+  "token_endpoint_auth_method": "none"
+}
+```
+
+### Authorization sequence
+
+1. POST `client_id` and optional `scope` to the discovered `device_authorization_endpoint`.
+2. Show `user_code` and open `verification_uri_complete` on the user's browser, or direct the user to `verification_uri` and ask them to enter `user_code`.
+3. Poll `token_endpoint` at the returned `interval` with:
+
+   ```http
+   grant_type=urn:ietf:params:oauth:grant-type:device_code
+   client_id={registered-client-id}
+   device_code={returned-device-code}
+   ```
+
+4. Handle `authorization_pending`, increase the delay after `slow_down`, and stop on `access_denied` or `expired_token`.
+5. Use the returned bearer access token for MCP requests and, when issued, refresh it through the existing `refresh_token` grant.

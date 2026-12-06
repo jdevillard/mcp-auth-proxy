@@ -7,6 +7,7 @@
 ## Overview
 
 - **Drop-in OAuth 2.1/OIDC gateway for MCP servers — put it in front, no code changes.**
+- **CLI-friendly device authorization**: OAuth Device Authorization Grant for native and headless clients, while users authenticate with the configured provider in a browser.
 - **Your IdP, your choice**: Google, GitHub, or any OIDC provider — e.g. Okta, Auth0, Azure AD, Keycloak — plus optional password.
 - **Flexible user matching**: Support exact matching and glob patterns for user authorization (e.g., `*@company.com`)
 - **Publish local MCP servers safely**: Supports all stdio, SSE, and HTTP transports. For stdio, traffic is converted to `/mcp`. For SSE/HTTP, it's proxied as-is. Of course, with authentication.
